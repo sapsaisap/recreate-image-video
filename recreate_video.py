@@ -175,9 +175,12 @@ MODEL_SHUTDOWN: dict[str, date] = {}
 DEFAULT_MODEL_CHAIN = "gemini-3.6-flash,gemini-3.5-flash,gemini-3.5-flash-lite,gemini-3.1-flash-lite"
 METADATA_MODEL_CHAIN = DEFAULT_MODEL_CHAIN
 STORY_MODEL_CHAIN = DEFAULT_MODEL_CHAIN
-# Free-tier 3.x models used for Grounding with Google Search.
-FREE_SEARCH_MODELS = FREE_TIER_MODELS
-# Steps whose result is only used when it came from a real Google Search.
+# Gemini 3.x free-tier models return 429 RESOURCE_EXHAUSTED when Google Search
+# grounding is attached, so free-tier search models is empty by default and
+# metadata / story use structured JSON output directly on 3.x.
+FREE_SEARCH_MODELS: frozenset[str] = frozenset()
+# Steps whose result is only used when it came from a real Google Search
+# (enforced whenever FREE_SEARCH_MODELS is non-empty).
 SEARCH_ONLY_TASKS = frozenset({"metadata"})
 TASK_MODEL_ENV = {
     "analysis": ("GEMINI_ANALYSIS_MODELS", DEFAULT_MODEL_CHAIN),
@@ -194,6 +197,7 @@ TIMEOUT_IMAGE_SECONDS = 90
 TIMEOUT_VIDEO_SECONDS = 180
 TIMEOUT_LONG_VIDEO_SECONDS = 300  # Summarise to Short: sources up to 5 minutes
 METADATA_THINKING_BUDGET: int | None = None
+MAX_RETRY_DELAY_SECONDS = 5.0
 
 
 def gemini_http_options(timeout_seconds: int) -> dict:
@@ -272,12 +276,12 @@ def _env_models(name: str, default: str) -> tuple[str, ...]:
 class Config:
     api_key: str = field(default_factory=_primary_api_key_from_env)
     extra_api_keys: tuple[tuple[str, str], ...] = field(default_factory=_extra_api_keys_from_env)
-    soft_daily_limit: int = max(0, _env_int("GEMINI_KEY_SOFT_DAILY_LIMIT", 15))
+    soft_daily_limit: int = max(0, _env_int("GEMINI_KEY_SOFT_DAILY_LIMIT", 0))
     task_models: dict[str, tuple[str, ...]] = field(default_factory=lambda: {
         task: _env_models(env_name, default) for task, (env_name, default) in TASK_MODEL_ENV.items()
     })
-    rpm: int = max(1, _env_int("GEMINI_RPM", 8))
-    max_wait_seconds: int = max(30, _env_int("RATE_LIMIT_MAX_WAIT_SECONDS", 900))
+    rpm: int = max(1, _env_int("GEMINI_RPM", 15))
+    max_wait_seconds: int = max(10, _env_int("RATE_LIMIT_MAX_WAIT_SECONDS", 60))
     max_video_seconds: int = _env_int("MAX_VIDEO_SECONDS", 60)
     # Summarise to Short takes longer sources (YouTube / Instagram up to 5 min).
     summary_max_video_seconds: int = _env_int("SUMMARY_MAX_VIDEO_SECONDS", 300)
@@ -350,7 +354,7 @@ class Config:
                 )
             elif not self.models_for(task):
                 issues.append(f"Every model in {env_name} has been shut down -- add a current free-tier model.")
-            elif task in SEARCH_ONLY_TASKS and not set(self.models_for(task)) & FREE_SEARCH_MODELS:
+            elif task in SEARCH_ONLY_TASKS and FREE_SEARCH_MODELS and not set(self.models_for(task)) & FREE_SEARCH_MODELS:
                 issues.append(
                     f"{env_name} has no model that can use Google Search on the free tier "
                     f"({', '.join(sorted(FREE_SEARCH_MODELS))}), and metadata is only written from search results."
@@ -988,10 +992,10 @@ class _SearchQuotaOnKey(RuntimeError):
 
 
 def _throttle(key_id: str | None = None) -> None:
-    """Keeps at least 60/GEMINI_RPM seconds between Gemini calls per key so the
-    free-tier per-minute limit is rarely hit in the first place."""
+    """Keeps at least 60/GEMINI_RPM seconds (capped at MAX_RETRY_DELAY_SECONDS)
+    between Gemini calls per key so rate limits are rarely hit."""
     target = key_id or _active_key_id()
-    interval = 60.0 / CONFIG.rpm
+    interval = min(MAX_RETRY_DELAY_SECONDS, 60.0 / CONFIG.rpm)
     with _STATE.lock:
         now = time.monotonic()
         last = _STATE.last_calls.get(target, 0.0)
@@ -999,6 +1003,7 @@ def _throttle(key_id: str | None = None) -> None:
         recent = _prune_recent_calls(target, now)
         if len(recent) >= CONFIG.rpm:
             wait = max(wait, max(0.0, recent[0] + 60.0 - now))
+        wait = min(MAX_RETRY_DELAY_SECONDS, wait)
         if wait > 0:
             time.sleep(wait)
             now = time.monotonic()
@@ -1146,7 +1151,8 @@ def _readable_error(exc: Exception, key_id: str | None = None) -> str:
 
 
 def key_candidates(task: str = "analysis") -> list[str]:
-    """Non-invalid configured key IDs ordered by readiness for `task`."""
+    """Non-invalid configured key IDs in strict sequential order (use Key 1
+    completely before Key 2, then Key 3), skipping keys exhausted for `task`."""
     all_keys = _configured_key_ids()
     chain = CONFIG.models_for(task)
     now = time.monotonic()
@@ -1163,13 +1169,7 @@ def key_candidates(task: str = "analysis") -> list[str]:
                 continue
             cooling = _cooling_models_for_key(k_id, now)
             ready_models = [m for m in usable if m not in cooling]
-            first_ready_rank = chain.index(ready_models[0]) if ready_models else len(chain)
-            calls_on_task = sum(bucket["calls"].get(m, 0) for m in usable)
-            over_soft = 0
-            if ready_models and CONFIG.soft_daily_limit > 0:
-                over_soft = 1 if bucket["calls"].get(ready_models[0], 0) >= CONFIG.soft_daily_limit else 0
-            rpm_busy = 1 if _is_rpm_busy(k_id) else 0
-            score = (0 if ready_models else 1, first_ready_rank, over_soft, rpm_busy, calls_on_task, idx)
+            score = (0 if ready_models else 1, idx)
             eligible.append((score, k_id))
     if not eligible:
         return all_keys
@@ -1230,6 +1230,7 @@ def call_gemini(
     passed_over: set[tuple[str, str]] = set()  # (key_id, model) set aside for this call
     current_pair: tuple[str, str] | None = None
     failures_on_pair = 0
+    just_switched_on_error = False
     deadline = time.monotonic() + CONFIG.max_wait_seconds
 
     while True:
@@ -1242,13 +1243,12 @@ def call_gemini(
                     "Gemini rejected all configured API keys. Check GEMINI_API_KEY / gemini1 / gemini2."
                 )
             unusable_by_key = {k_id: dict(_key_bucket(state, k_id)["unavailable"]) for k_id in valid_keys}
-            calls_by_key = {k_id: dict(_key_bucket(state, k_id)["calls"]) for k_id in valid_keys}
             search_used_by_key = {k_id: bool(_key_bucket(state, k_id).get("search_used_up")) for k_id in valid_keys}
             cooling_by_key = {k_id: _cooling_models_for_key(k_id, now) for k_id in valid_keys}
 
         available: list[tuple[str, str]] = []
-        for model in chain:
-            for k_id in valid_keys:
+        for k_id in valid_keys:
+            for model in chain:
                 if task and model in unusable_by_key[k_id]:
                     continue
                 if require_search and search_used_by_key[k_id]:
@@ -1260,7 +1260,7 @@ def call_gemini(
                 raise QuotaExhaustedError(_search_used_up_message())
             details = "; ".join(
                 f"{_key_label(k)}/{m}: {unusable_by_key[k].get(m, 'unavailable')}"
-                for m in chain for k in valid_keys
+                for k in valid_keys for m in chain
             )
             raise QuotaExhaustedError(
                 f"No free-tier Gemini model is left for this step today ({details}). "
@@ -1270,19 +1270,14 @@ def call_gemini(
         candidates = [pair for pair in available if pair not in passed_over] or available
         key_index = {k_id: idx for idx, k_id in enumerate(valid_keys)}
         model_index = {m: idx for idx, m in enumerate(chain)}
-        multi_key = len(valid_keys) > 1
 
         def _candidate_rank(pair: tuple[str, str]) -> tuple:
+            # Strict sequential key order: exhaust all models on Key 1 before moving
+            # to Key 2, then Key 3 (no proactive auto-swap across keys).
             k_id, m = pair
             cooling_left = cooling_by_key[k_id].get(m, 0.0) if task else 0.0
             is_cooling = 1 if cooling_left > 0 else 0
-            m_rank = model_index[m]
-            calls_cnt = calls_by_key[k_id].get(m, 0)
-            over_soft = 1 if (task and multi_key and CONFIG.soft_daily_limit > 0 and calls_cnt >= CONFIG.soft_daily_limit) else 0
-            rpm_busy = 1 if (throttle and multi_key and _is_rpm_busy(k_id)) else 0
-            # When keys are past the soft limit, balance by fewest calls; otherwise keep key order.
-            tie = (calls_cnt, key_index[k_id]) if over_soft else (0, key_index[k_id])
-            return (is_cooling, m_rank, over_soft, rpm_busy, tie, cooling_left)
+            return (key_index[k_id], is_cooling, model_index[m], cooling_left)
 
         candidates.sort(key=_candidate_rank)
         key_id, model = candidates[0]
@@ -1290,16 +1285,11 @@ def call_gemini(
         if (key_id, model) != current_pair:
             if current_pair is not None:
                 prev_key, prev_model = current_pair
-                if key_id != prev_key and model == prev_model:
+                if key_id != prev_key:
                     logger.info(
-                        f"[GEMINI] {label} shifting key {_key_label(prev_key)} -> {_key_label(key_id)} on {model}"
+                        f"[GEMINI] {label} switching key {_key_label(prev_key)} -> {_key_label(key_id)} on {model}"
                     )
-                    notify(f"Switching to {_key_label(key_id)} on {model}")
-                elif key_id != prev_key:
-                    logger.info(
-                        f"[GEMINI] {label} switching to {_key_label(key_id)}/{model}"
-                    )
-                    notify(f"Switching to {model} ({_key_label(key_id)})")
+                    notify(f"Switching to {_key_label(key_id)} ({model})")
                 else:
                     notify(f"Switching to {model}")
             current_pair = (key_id, model)
@@ -1309,8 +1299,9 @@ def call_gemini(
             _record_call(model, key_id=key_id)
         try:
             with bind_gemini_key(key_id):
-                if throttle:
+                if throttle and not just_switched_on_error:
                     _throttle()
+                just_switched_on_error = False
                 result = fn(model)
             if task:
                 _clear_cooldown(model, key_id=key_id)
@@ -1320,11 +1311,13 @@ def call_gemini(
         except _SearchQuotaOnKey as exc:
             logger.warning(f"[GEMINI] {label} key={_key_label(key_id)} search quota used up: {exc}")
             passed_over.add((key_id, model))
+            just_switched_on_error = True
             notify(f"Search quota reached on {_key_label(key_id)} -- trying next key")
             continue
         except _NotGrounded as exc:
             logger.warning(f"[GEMINI] {label} key={_key_label(key_id)} model={model} {exc}")
             passed_over.add((key_id, model))
+            just_switched_on_error = True
             if not any(pair not in passed_over for pair in available):
                 grounded_models = list(dict.fromkeys(m for _, m in available))
                 raise GeminiCallError(
@@ -1339,11 +1332,13 @@ def call_gemini(
             if reason:
                 logger.warning(f"[GEMINI] {label} key={_key_label(key_id)} model={model} {reason}: {exc}")
                 _mark_unavailable(model, reason, key_id=key_id)
+                just_switched_on_error = True
                 notify(f"{model} ({_key_label(key_id)}): {reason}")
                 continue
             if _is_invalid_key_error(exc):
                 logger.error(f"[GEMINI] {label} key={_key_label(key_id)} rejected: {exc}")
                 _mark_key_invalid(key_id, "invalid API key")
+                just_switched_on_error = True
                 if any(k != key_id for k in valid_keys):
                     notify(f"API key {_key_label(key_id)} was rejected -- switching to next key")
                     continue
@@ -1355,18 +1350,24 @@ def call_gemini(
             failures_on_pair += 1
             can_switch = bool(task) and any(pair != (key_id, model) and pair not in passed_over for pair in available)
             if can_switch and kind == "rate":
-                _cool_down(model, _retry_delay_seconds(exc) or 30.0, key_id=key_id)
-                passed_over.add((key_id, model))
-                logger.warning(
-                    f"[GEMINI] {label} key={_key_label(key_id)} model={model} per-minute limit, switching: {exc}"
+                _cool_down(
+                    model,
+                    min(MAX_RETRY_DELAY_SECONDS, _retry_delay_seconds(exc) or MAX_RETRY_DELAY_SECONDS),
+                    key_id=key_id,
                 )
-                notify(f"{model} ({_key_label(key_id)}) is rate-limited -- switching")
+                passed_over.add((key_id, model))
+                just_switched_on_error = True
+                logger.warning(
+                    f"[GEMINI] {label} key={_key_label(key_id)} model={model} quota/rate limit, switching: {exc}"
+                )
+                notify(f"{model} ({_key_label(key_id)}) hit limit -- switching")
                 continue
             # "High demand" (503) spells last minutes and a 503 can take ~45 s
             # to arrive, so retrying the same model only adds delay: switch now.
             if can_switch and kind == "transient" and (failures_on_pair >= 2 or _is_overloaded(exc)):
                 _cool_down(model, COOLDOWN_BUSY_SECONDS, key_id=key_id)
                 passed_over.add((key_id, model))
+                just_switched_on_error = True
                 logger.warning(
                     f"[GEMINI] {label} key={_key_label(key_id)} model={model} busy, switching: {exc}"
                 )
@@ -1377,14 +1378,15 @@ def call_gemini(
             if delay is None and can_switch:  # first transient failure: one quick retry
                 delay = QUICK_RETRY_SECONDS + random.uniform(0.0, 0.5)
             elif delay is None:
-                delay = min(60.0, 5.0 * 2 ** (failures_on_pair - 1)) + random.uniform(1.0, 3.0)
+                delay = min(MAX_RETRY_DELAY_SECONDS, 2.0 * failures_on_pair + random.uniform(0.0, 1.0))
             else:
-                delay += random.uniform(1.0, 3.0)
+                delay = min(MAX_RETRY_DELAY_SECONDS, delay)
+            delay = min(MAX_RETRY_DELAY_SECONDS, delay)
             remaining = deadline - time.monotonic()
             if delay > remaining:
                 raise GeminiCallError(
                     f"Gemini was still rate-limited/unavailable after waiting "
-                    f"{CONFIG.max_wait_seconds}s. Try again in a few minutes, or raise "
+                    f"{CONFIG.max_wait_seconds}s. Try again in a moment, or raise "
                     "RATE_LIMIT_MAX_WAIT_SECONDS."
                 ) from exc
             wait_reason = (
@@ -3371,7 +3373,8 @@ def generate_with_optional_search(
     """
     from google.genai import types as genai_types
 
-    if require_search and _search_used_up():
+    effective_require_search = require_search and bool(FREE_SEARCH_MODELS)
+    if effective_require_search and _search_used_up():
         raise QuotaExhaustedError(_search_used_up_message())
 
     def ask(model: str, search: bool, insist: bool = False):
@@ -3419,7 +3422,7 @@ def generate_with_optional_search(
                 again = ask(model, search=True, insist=True)
                 if again[1] or again[2]:
                     return again
-                if require_search:
+                if effective_require_search:
                     raise _NotGrounded("Gemini answered without running Google Search")
                 return result
             except _NotGrounded:
@@ -3431,19 +3434,19 @@ def generate_with_optional_search(
                 _mark_search_used_up(current_key)
                 if not _search_used_up():
                     raise _SearchQuotaOnKey(str(exc)) from exc
-                if require_search:
+                if effective_require_search:
                     raise QuotaExhaustedError(_search_used_up_message()) from exc
                 notify("Today's free Google Search quota is used up -- continuing without search")
                 _record_call(model, key_id=current_key)
-        if require_search:  # another session or key used up the search quota meanwhile
+        if effective_require_search:  # another session or key used up the search quota meanwhile
             if not _search_used_up():
                 raise _SearchQuotaOnKey("search quota used up on this key")
             raise QuotaExhaustedError(_search_used_up_message())
         return ask(model, search=False)
 
     return call_gemini(run, notify, task=task, label=label,
-                       only_models=FREE_SEARCH_MODELS if require_search else None,
-                       require_search=require_search)
+                       only_models=FREE_SEARCH_MODELS if effective_require_search else None,
+                       require_search=effective_require_search)
 
 
 def _search_used_up_message() -> str:
@@ -4402,11 +4405,14 @@ def _render_quota_sidebar(st) -> None:
             else:
                 k_status = ":green[ready]"
             st.caption(f"Key `{entry['label']}` · {total} call(s) · {k_status}")
-    search_models = [m for m in CONFIG.models_for("metadata") if m in FREE_SEARCH_MODELS]
-    search = (":red[used up -- metadata waits for the reset]" if snapshot["search_used_up"]
-              else ":green[available]" if search_models else ":red[no search model left]")
-    daily_search_cap = 500 * max(1, sum(1 for k in keys if not k.get("invalid")))
-    st.caption(f"Google Search ({', '.join(search_models) or 'none'}; {daily_search_cap} free a day) · {search}")
+    if FREE_SEARCH_MODELS:
+        search_models = [m for m in CONFIG.models_for("metadata") if m in FREE_SEARCH_MODELS]
+        search = (":red[used up -- metadata waits for the reset]" if snapshot["search_used_up"]
+                  else ":green[available]" if search_models else ":red[no search model left]")
+        daily_search_cap = 500 * max(1, sum(1 for k in keys if not k.get("invalid")))
+        st.caption(f"Google Search ({', '.join(search_models) or 'none'}; {daily_search_cap} free a day) · {search}")
+    else:
+        st.caption("Metadata uses Gemini 3.x directly (Google Search grounding is off on 3.x free tier).")
     st.caption(
         f"Counts are this app's requests only. Free quotas reset at midnight "
         f"Pacific time (in {_format_reset_wait()})."

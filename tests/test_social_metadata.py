@@ -241,11 +241,12 @@ class TestGenerateMetadata:
     @pytest.fixture
     def fake(self, tmp_path, monkeypatch):
         monkeypatch.setattr(rv, "FREE_SEARCH_MODELS", frozenset({"gemini-3.6-flash", "gemini-3.5-flash"}))
-        monkeypatch.setattr(rv, "CONFIG", dataclasses.replace(rv.CONFIG, work_dir=tmp_path, task_models={
-            **rv.CONFIG.task_models,
-            "metadata": ("gemini-3.6-flash", "gemini-3.5-flash", "gemini-3.5-flash-lite"),
-            "story": ("gemini-3.6-flash", "gemini-3.5-flash-lite"),
-        }))
+        monkeypatch.setattr(rv, "CONFIG", dataclasses.replace(
+            rv.CONFIG, api_key="test-key-1", extra_api_keys=(), work_dir=tmp_path, task_models={
+                **rv.CONFIG.task_models,
+                "metadata": ("gemini-3.6-flash", "gemini-3.5-flash", "gemini-3.5-flash-lite"),
+                "story": ("gemini-3.6-flash", "gemini-3.5-flash-lite"),
+            }))
         monkeypatch.setattr(rv._STATE, "quota", None)
         monkeypatch.setattr(rv._STATE, "cooldowns", {})
         monkeypatch.setattr(rv, "_throttle", lambda: None)

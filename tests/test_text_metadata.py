@@ -122,7 +122,7 @@ class TestPromptAndTrending:
             youtube_description="d", youtube_tags=["phone drop meme"], instagram_caption="c",
             instagram_hashtags=["#phonememe", "#techhumor", "#futuretech", "#gadgets", "#memesdaily"],
             trending_now=["'Phones in 2070' format is trending on Reels", "#phonememe came from it"])
-        meta = rv._finish_metadata(draft, "image", ["phone meme"], [], "gemini-2.5-flash")
+        meta = rv._finish_metadata(draft, "image", ["phone meme"], [], "gemini-3.6-flash")
         assert meta.trending_now == "'Phones in 2070' format is trending on Reels #phonememe came from it"
         assert "📈 TRENDING NOW" in rv.render_social_metadata(meta)
 

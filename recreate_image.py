@@ -487,7 +487,6 @@ def analyze_image(path: Path, notify: Notify = _noop_notify) -> ImageAnalysis:
     from google.genai import types as genai_types
 
     notify("Analysing image with Gemini Vision...")
-    client = get_client()
     image_bytes = path.read_bytes()
     suffix = path.suffix.lower().lstrip(".")
     mime_map = {"jpg": "image/jpeg", "jpeg": "image/jpeg", "png": "image/png",
@@ -495,7 +494,7 @@ def analyze_image(path: Path, notify: Notify = _noop_notify) -> ImageAnalysis:
     mime = mime_map.get(suffix, "image/jpeg")
 
     def run(model: str) -> ImageAnalysis:
-        response = client.models.generate_content(
+        response = get_client().models.generate_content(
             model=model,
             contents=[
                 genai_types.Part.from_bytes(data=image_bytes, mime_type=mime),
@@ -523,11 +522,10 @@ def generate_image_plan(
     from google.genai import types as genai_types
 
     notify("Writing image recreation prompts...")
-    client = get_client()
     request = _plan_prompt_image(analysis)
 
     def run(model: str) -> ImageRecreationPlan:
-        response = client.models.generate_content(
+        response = get_client().models.generate_content(
             model=model,
             contents=[request],
             config=genai_types.GenerateContentConfig(

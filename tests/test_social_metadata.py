@@ -240,11 +240,11 @@ def search_quota_error():
 class TestGenerateMetadata:
     @pytest.fixture
     def fake(self, tmp_path, monkeypatch):
-        # A 3.x model in the metadata list must never be used: it cannot search.
+        monkeypatch.setattr(rv, "FREE_SEARCH_MODELS", frozenset({"gemini-3.6-flash", "gemini-3.5-flash"}))
         monkeypatch.setattr(rv, "CONFIG", dataclasses.replace(rv.CONFIG, work_dir=tmp_path, task_models={
             **rv.CONFIG.task_models,
-            "metadata": ("gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-3.5-flash-lite"),
-            "story": ("gemini-2.5-flash", "gemini-3.6-flash"),
+            "metadata": ("gemini-3.6-flash", "gemini-3.5-flash", "gemini-3.5-flash-lite"),
+            "story": ("gemini-3.6-flash", "gemini-3.5-flash-lite"),
         }))
         monkeypatch.setattr(rv._STATE, "quota", None)
         monkeypatch.setattr(rv._STATE, "cooldowns", {})
@@ -268,20 +268,20 @@ class TestGenerateMetadata:
         calls, replies = fake
         replies.append(grounded_response(make_draft()))
         meta = rv.generate_metadata("Content: biryani", "video", "Telugu")
-        assert calls[0]["model"] == "gemini-2.5-flash" and calls[0]["search"] and calls[0]["schema"] is None
+        assert calls[0]["model"] == "gemini-3.6-flash" and calls[0]["search"] and calls[0]["schema"] is None
         assert "use Google Search" in calls[0]["prompt"] and "Tenglish" in calls[0]["prompt"]
         assert meta.grounded and meta.search_queries == ["telugu biryani recipe shorts", "hyderabadi biryani"]
         assert meta.sources == [{"title": "youtube.com", "uri": "https://example.com/a"}]
-        assert meta.youtube_title.endswith(f"{SHORTS} #food") and meta.model == "gemini-2.5-flash"
+        assert meta.youtube_title.endswith(f"{SHORTS} #food") and meta.model == "gemini-3.6-flash"
         assert "#comedy' if the content is meant to be funny" in calls[0]["prompt"]
-        assert "Google Search · gemini-2.5-flash (2 searches, 1 sources)" in rv.render_social_metadata(meta)
+        assert "Google Search · gemini-3.6-flash (2 searches, 1 sources)" in rv.render_social_metadata(meta)
 
     def test_search_quota_used_up_stops_instead_of_guessing(self, fake):
         calls, replies = fake
         replies.append(search_quota_error())
         with pytest.raises(rv.QuotaExhaustedError, match="only written from Google Search"):
             rv.generate_metadata("Content: biryani", "video", "English")
-        assert [(c["model"], c["search"]) for c in calls] == [("gemini-2.5-flash", True)]
+        assert [(c["model"], c["search"]) for c in calls] == [("gemini-3.6-flash", True)]
         assert rv._search_used_up() and rv._unavailable_models() == {}
 
     def test_no_request_once_search_used_up_today(self, fake):
@@ -293,8 +293,8 @@ class TestGenerateMetadata:
 
     def test_never_written_by_a_model_without_search(self, fake):
         calls, _ = fake
-        rv._mark_unavailable("gemini-2.5-flash", "daily free quota used up")
-        rv._mark_unavailable("gemini-2.5-flash-lite", "daily free quota used up")
+        rv._mark_unavailable("gemini-3.6-flash", "daily free quota used up")
+        rv._mark_unavailable("gemini-3.5-flash", "daily free quota used up")
         with pytest.raises(rv.QuotaExhaustedError):
             rv.generate_metadata("Content: poster", "image", "English")
         assert calls == []
@@ -304,8 +304,8 @@ class TestGenerateMetadata:
         replies += [busy_error(), grounded_response(make_draft())]
         meta = rv.generate_metadata("Content: biryani", "video", "English")
         assert [(c["model"], c["search"]) for c in calls] == [
-            ("gemini-2.5-flash", True), ("gemini-2.5-flash-lite", True)]
-        assert meta.grounded and meta.model == "gemini-2.5-flash-lite"
+            ("gemini-3.6-flash", True), ("gemini-3.5-flash", True)]
+        assert meta.grounded and meta.model == "gemini-3.5-flash"
 
     def test_answer_without_searching_is_asked_again(self, fake):
         calls, replies = fake
@@ -318,15 +318,15 @@ class TestGenerateMetadata:
         calls, replies = fake
         replies.extend([ungrounded_response(), ungrounded_response(), grounded_response(make_draft())])
         meta = rv.generate_metadata("Content: biryani", "video", "English")
-        assert [c["model"] for c in calls] == ["gemini-2.5-flash", "gemini-2.5-flash", "gemini-2.5-flash-lite"]
-        assert meta.grounded and meta.model == "gemini-2.5-flash-lite"
+        assert [c["model"] for c in calls] == ["gemini-3.6-flash", "gemini-3.6-flash", "gemini-3.5-flash"]
+        assert meta.grounded and meta.model == "gemini-3.5-flash"
 
     def test_no_metadata_when_no_model_searches(self, fake):
         calls, replies = fake
         replies.extend(ungrounded_response() for _ in range(4))
         with pytest.raises(rv.GeminiCallError, match="nothing was written"):
             rv.generate_metadata("Content: biryani", "video", "English")
-        assert len(calls) == 4 and {c["model"] for c in calls} == {"gemini-2.5-flash", "gemini-2.5-flash-lite"}
+        assert len(calls) == 4 and {c["model"] for c in calls} == {"gemini-3.6-flash", "gemini-3.5-flash"}
 
     def test_lite_json_quirks_are_accepted(self, fake):
         calls, replies = fake
@@ -342,13 +342,13 @@ class TestGenerateMetadata:
 
     def test_summary_script_still_falls_back_without_search(self, fake):
         calls, replies = fake
-        rv._mark_unavailable("gemini-2.5-flash", "daily free quota used up")
+        rv._mark_unavailable("gemini-3.6-flash", "daily free quota used up")
         replies.append(SimpleNamespace(parsed=make_draft()))
         _, queries, sources, model = rv.generate_with_optional_search(
             lambda search: "write it", SocialMetadataDraft, task="story", label="story")
-        assert [(c["model"], c["search"]) for c in calls] == [("gemini-3.6-flash", False)]
-        assert (queries, sources, model) == ([], [], "gemini-3.6-flash")
-        assert rv.grounding_label(queries, sources, model).startswith("⚠️ Not grounded · gemini-3.6-flash")
+        assert [(c["model"], c["search"]) for c in calls] == [("gemini-3.5-flash-lite", False)]
+        assert (queries, sources, model) == ([], [], "gemini-3.5-flash-lite")
+        assert rv.grounding_label(queries, sources, model).startswith("⚠️ Not grounded · gemini-3.5-flash-lite")
 
 
 class TestHashtagFill:
@@ -375,7 +375,7 @@ class TestMetadataRetry:
             def make(notify):
                 st.session_state["attempts"] = st.session_state.get("attempts", 0) + 1
                 if st.session_state["attempts"] == 1:
-                    raise rv.GeminiCallError("gemini-2.5-flash is busy")
+                    raise rv.GeminiCallError("gemini-3.6-flash is busy")
                 st.session_state["social"] = rv.SocialMetadata(
                     youtube_title="T #Shorts", youtube_description="D", youtube_tags="a, b",
                     instagram_caption="C", instagram_hashtags="#a #b #c #d #e")
@@ -384,7 +384,7 @@ class TestMetadataRetry:
             rv.render_social_or_generate(st, st.session_state.get("social"), "k", make)
 
         app = AppTest.from_function(page, args=(str(rv.APP_DIR),), default_timeout=60).run()
-        assert any("gemini-2.5-flash is busy" in w.value for w in app.warning)
+        assert any("gemini-3.6-flash is busy" in w.value for w in app.warning)
         app = app.run()  # a plain rerun does not retry on its own
         assert app.session_state.attempts == 1
         next(b for b in app.button if b.label == "Retry metadata").click()

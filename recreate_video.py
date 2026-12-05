@@ -28,6 +28,8 @@ Config lives in .env next to this file (see .env.example).
 from __future__ import annotations
 
 import argparse
+import contextlib
+import contextvars
 import hashlib
 import ipaddress
 import json
@@ -74,7 +76,10 @@ def _inject_streamlit_secrets() -> None:
         if load_quietly is not None and not load_quietly():
             return
         for key in (
-            "GEMINI_API_KEY", "COOKIES_FILE", "DOWNLOAD_PROXY", "GEMINI_RPM",
+            "GEMINI_API_KEY", "gemini", "gemini1", "gemini2",
+            "GEMINI_API_KEY_1", "GEMINI_API_KEY_2", "GEMINI_API_KEY1", "GEMINI_API_KEY2", "GEMINI_API_KEYS",
+            "GEMINI_KEY_SOFT_DAILY_LIMIT",
+            "COOKIES_FILE", "DOWNLOAD_PROXY", "GEMINI_RPM",
             "GEMINI_ANALYSIS_MODELS", "GEMINI_TEXT_MODELS", "GEMINI_METADATA_MODELS", "GEMINI_STORY_MODELS",
             "SUMMARY_MAX_VIDEO_SECONDS",
             "DIALOGUE_SCRIPT", "METADATA_LANGUAGE", "URL_ALLOWLIST",
@@ -143,19 +148,20 @@ def _seconds_until_quota_reset() -> int:
     return max(0, int((midnight - now).total_seconds()))
 
 
-# Models a free-tier key can use (each one answered on a free key, 2026-11-12).
-# gemini-3.8-flash and gemini-3.7-flash are left out: on the free key they
-# hung for 60-110 s and then answered 503 "high demand". gemini-2.5-pro is
-# gone for new users (404). Add a model only once it answers on a free key.
+# Models a free-tier key can use (Gemini 3.x free-tier models; 2.5 models
+# are deprecated and removed). gemini-3.8-flash and gemini-3.7-flash are left
+# out: on the free key they hung for 60-110 s and then answered 503 "high demand".
+# Add a model only once it answers on a free key.
 FREE_TIER_MODELS = frozenset({
     "gemini-3.6-flash", "gemini-3.5-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite",
-    "gemini-2.5-flash", "gemini-2.5-flash-lite",
 })
 
-# Shutdown dates from the deprecations page. From that date the model is
-# dropped from every chain: Google routes its requests to another model, so
-# keeping it would only spend that other model's quota twice.
-MODEL_SHUTDOWN = {"gemini-2.5-flash": date(2026, 12, 1)}
+DEPRECATED_MODELS = frozenset({"gemini-2.5-flash", "gemini-2.5-flash-lite"})
+
+# Shutdown dates from the deprecations page (empty when none of the active
+# free-tier models have an upcoming shutdown). From that date a model is
+# dropped from every chain automatically.
+MODEL_SHUTDOWN: dict[str, date] = {}
 
 # Which models each kind of Gemini call tries, in order. call_gemini starts
 # with the first model that is not used up today and not cooling down after
@@ -165,24 +171,12 @@ MODEL_SHUTDOWN = {"gemini-2.5-flash": date(2026, 12, 1)}
 #   metadata: writes the YouTube / Instagram metadata (Google Search)
 #   story:    Summarise to Short's fact-checked script (Google Search)
 # Newest full model first; gemini-3.1-flash-lite last (works, but took ~25 s
-# for a one-word reply). Google Search runs only on the 2.5 models
-# (FREE_SEARCH_MODELS; the 3.x free tier refuses it with a 429), so the steps
-# that search start on them: metadata uses nothing else -- it is only written
-# from real search results -- and the summary script falls back to the newest
-# models without search. gemini-2.5-flash drops out automatically at its
-# shutdown on 2026-12-01.
-DEFAULT_MODEL_CHAIN = (
-    "gemini-3.6-flash,gemini-3.5-flash,gemini-2.5-flash,gemini-3.5-flash-lite,gemini-2.5-flash-lite,"
-    "gemini-3.1-flash-lite"
-)
-METADATA_MODEL_CHAIN = "gemini-2.5-flash,gemini-2.5-flash-lite"
-STORY_MODEL_CHAIN = (
-    "gemini-2.5-flash,gemini-2.5-flash-lite,gemini-3.6-flash,gemini-3.5-flash,gemini-3.5-flash-lite,"
-    "gemini-3.1-flash-lite"
-)
-# Free-tier models whose quota includes Grounding with Google Search (500
-# requests/day, shared by both). Every 3.x model answers 429 with search on.
-FREE_SEARCH_MODELS = frozenset({"gemini-2.5-flash", "gemini-2.5-flash-lite"})
+# for a one-word reply).
+DEFAULT_MODEL_CHAIN = "gemini-3.6-flash,gemini-3.5-flash,gemini-3.5-flash-lite,gemini-3.1-flash-lite"
+METADATA_MODEL_CHAIN = DEFAULT_MODEL_CHAIN
+STORY_MODEL_CHAIN = DEFAULT_MODEL_CHAIN
+# Free-tier 3.x models used for Grounding with Google Search.
+FREE_SEARCH_MODELS = FREE_TIER_MODELS
 # Steps whose result is only used when it came from a real Google Search.
 SEARCH_ONLY_TASKS = frozenset({"metadata"})
 TASK_MODEL_ENV = {
@@ -199,9 +193,7 @@ TIMEOUT_SEARCH_SECONDS = 90  # Google Search grounding adds a few searches
 TIMEOUT_IMAGE_SECONDS = 90
 TIMEOUT_VIDEO_SECONDS = 180
 TIMEOUT_LONG_VIDEO_SECONDS = 300  # Summarise to Short: sources up to 5 minutes
-# Metadata needs little reasoning: a small thinking budget on gemini-2.5-flash
-# makes it noticeably faster.
-METADATA_THINKING_BUDGET = 512
+METADATA_THINKING_BUDGET: int | None = None
 
 
 def gemini_http_options(timeout_seconds: int) -> dict:
@@ -209,11 +201,80 @@ def gemini_http_options(timeout_seconds: int) -> dict:
     return {"api_version": "v1beta", "timeout": int(timeout_seconds * 1000)}
 
 
+_PRIMARY_KEY_ENV_NAMES = ("GEMINI_API_KEY", "gemini")
+_EXTRA_KEY_ENV_NAMES = (
+    "gemini1", "GEMINI_API_KEY_1", "GEMINI_API_KEY1",
+    "gemini2", "GEMINI_API_KEY_2", "GEMINI_API_KEY2",
+    *(f"gemini{i}" for i in range(3, 10)),
+    *(f"GEMINI_API_KEY_{i}" for i in range(3, 10)),
+    *(f"GEMINI_API_KEY{i}" for i in range(3, 10)),
+)
+
+
+def _primary_api_key_from_env() -> str:
+    for name in _PRIMARY_KEY_ENV_NAMES:
+        val = os.getenv(name, "").strip()
+        if val:
+            return val
+    for name in _EXTRA_KEY_ENV_NAMES:
+        val = os.getenv(name, "").strip()
+        if val:
+            return val
+    raw_list = [item.strip() for item in os.getenv("GEMINI_API_KEYS", "").split(",") if item.strip()]
+    return raw_list[0] if raw_list else ""
+
+
+def _primary_api_key_label() -> str:
+    for name in _PRIMARY_KEY_ENV_NAMES:
+        if os.getenv(name, "").strip():
+            return name
+    for name in _EXTRA_KEY_ENV_NAMES:
+        if os.getenv(name, "").strip():
+            return name
+    return "GEMINI_API_KEY"
+
+
+def _extra_api_keys_from_env() -> tuple[tuple[str, str], ...]:
+    primary = _primary_api_key_from_env()
+    seen: set[str] = {primary} if primary else set()
+    entries: list[tuple[str, str]] = []
+    for name in (*_PRIMARY_KEY_ENV_NAMES, *_EXTRA_KEY_ENV_NAMES):
+        val = os.getenv(name, "").strip()
+        if val and val not in seen:
+            seen.add(val)
+            entries.append((name, val))
+    for idx, val in enumerate(
+        (item.strip() for item in os.getenv("GEMINI_API_KEYS", "").split(",") if item.strip()), start=1
+    ):
+        if val not in seen:
+            seen.add(val)
+            entries.append((f"GEMINI_API_KEYS#{idx}", val))
+    return tuple(entries)
+
+
+def _make_key_id(label: str, secret: str) -> str:
+    digest = hashlib.sha256(secret.encode("utf-8")).hexdigest()[:8]
+    return f"{label}:{digest}"
+
+
+def _key_label(key_id: str) -> str:
+    return key_id.split(":", 1)[0]
+
+
+def _env_models(name: str, default: str) -> tuple[str, ...]:
+    items = [m for m in _env_list(name, default) if m not in DEPRECATED_MODELS]
+    if not items:
+        items = [m for m in default.split(",") if m.strip() and m.strip() not in DEPRECATED_MODELS]
+    return tuple(items)
+
+
 @dataclass(frozen=True)
 class Config:
-    api_key: str = os.getenv("GEMINI_API_KEY", "").strip()
+    api_key: str = field(default_factory=_primary_api_key_from_env)
+    extra_api_keys: tuple[tuple[str, str], ...] = field(default_factory=_extra_api_keys_from_env)
+    soft_daily_limit: int = max(0, _env_int("GEMINI_KEY_SOFT_DAILY_LIMIT", 15))
     task_models: dict[str, tuple[str, ...]] = field(default_factory=lambda: {
-        task: tuple(_env_list(env_name, default)) for task, (env_name, default) in TASK_MODEL_ENV.items()
+        task: _env_models(env_name, default) for task, (env_name, default) in TASK_MODEL_ENV.items()
     })
     rpm: int = max(1, _env_int("GEMINI_RPM", 8))
     max_wait_seconds: int = max(30, _env_int("RATE_LIMIT_MAX_WAIT_SECONDS", 900))
@@ -258,12 +319,27 @@ class Config:
     def all_models(self) -> list[str]:
         return list(dict.fromkeys(model for task in self.task_models for model in self.models_for(task)))
 
+    def configured_keys(self) -> list[tuple[str, str]]:
+        """Ordered, deduplicated list of (safe_key_id, secret) for all configured Gemini keys."""
+        entries: list[tuple[str, str]] = []
+        seen: set[str] = set()
+        primary = (self.api_key or "").strip()
+        if primary:
+            seen.add(primary)
+            entries.append((_make_key_id(_primary_api_key_label(), primary), primary))
+        for label, raw in self.extra_api_keys:
+            val = (raw or "").strip()
+            if val and val not in seen:
+                seen.add(val)
+                entries.append((_make_key_id(label, val), val))
+        return entries
+
     def problems(self) -> list[str]:
         issues = []
-        if not self.api_key:
+        if not self.configured_keys():
             issues.append(
-                "GEMINI_API_KEY is not set. "
-                "Add it to .env (local) or App Settings → Secrets (Streamlit Cloud)."
+                "GEMINI_API_KEY is not set (checked GEMINI_API_KEY, gemini, gemini1, gemini2). "
+                "Add at least one to .env (local) or App Settings → Secrets (Streamlit Cloud)."
             )
         for task, (env_name, _) in TASK_MODEL_ENV.items():
             paid = [model for model in self.task_models[task] if model not in FREE_TIER_MODELS]
@@ -522,29 +598,79 @@ if not hasattr(_STATE, "quota_lock"):  # stash created by an older version of th
     _STATE.quota_lock = threading.Lock()
     _STATE.quota = None
 if not hasattr(_STATE, "cooldowns"):
-    _STATE.cooldowns = {}  # model -> time.monotonic() until which it is set aside
+    _STATE.cooldowns = {}  # (key_id, model) -> time.monotonic() until which it is set aside
+if not hasattr(_STATE, "clients"):
+    _STATE.clients = {}  # key_id -> genai.Client
+if not hasattr(_STATE, "last_calls"):
+    _STATE.last_calls = {}  # key_id -> last monotonic call timestamp
+if not hasattr(_STATE, "recent_calls"):
+    _STATE.recent_calls = {}  # key_id -> list[float] of recent call timestamps (last 60s)
+if not hasattr(_STATE, "active_key_var"):
+    _STATE.active_key_var = contextvars.ContextVar("recreate_video_active_key", default=None)
+
+_DEFAULT_KEY_ID = "default"
 
 
-def get_client():
+def _configured_key_entries() -> list[tuple[str, str]]:
+    entries = CONFIG.configured_keys()
+    return entries if entries else [(_DEFAULT_KEY_ID, "")]
+
+
+def _configured_key_ids() -> list[str]:
+    return [key_id for key_id, _ in _configured_key_entries()]
+
+
+def _default_key_id() -> str:
+    return _configured_key_ids()[0]
+
+
+def _active_key_id() -> str:
+    current = _STATE.active_key_var.get()
+    if current:
+        return current
+    return _default_key_id()
+
+
+@contextlib.contextmanager
+def bind_gemini_key(key_id: str | None):
+    """Temporarily bind `get_client()` and per-key quota helpers to `key_id`."""
+    token = _STATE.active_key_var.set(key_id)
+    try:
+        yield
+    finally:
+        _STATE.active_key_var.reset(token)
+
+
+def get_client(key_id: str | None = None):
     from google import genai
 
+    configured = CONFIG.configured_keys()
+    if not configured:
+        raise RuntimeError("GEMINI_API_KEY is not configured.")
+    by_id = dict(configured)
+    target_id = key_id or _STATE.active_key_var.get()
+    if not target_id or target_id not in by_id:
+        target_id = configured[0][0]
+    secret = by_id[target_id]
+
     # If an existing client in cache does not have api_version='v1beta', drop it
-    client = getattr(_STATE, "client", None)
+    client = _STATE.clients.get(target_id)
     if client is not None:
         try:
             if getattr(client._api_client._http_options, "api_version", None) != "v1beta":
-                _STATE.client = None
+                _STATE.clients.pop(target_id, None)
+                client = None
         except Exception:
-            _STATE.client = None
+            _STATE.clients.pop(target_id, None)
+            client = None
 
-    if _STATE.client is None:
-        if not CONFIG.api_key:
-            raise RuntimeError("GEMINI_API_KEY is not configured.")
-        _STATE.client = genai.Client(
-            api_key=CONFIG.api_key,
+    if client is None:
+        client = genai.Client(
+            api_key=secret,
             http_options={"api_version": "v1beta"},
         )
-    return _STATE.client
+        _STATE.clients[target_id] = client
+    return client
 
 
 # ============================================================================
@@ -561,13 +687,17 @@ class QuotaExhaustedError(RuntimeError):
 
 
 # ── Daily free-tier quota memory ────────────────────────────────────────────
-# Which models are used up today, plus this app's call count per model. Shared
-# by every session through _STATE and kept on disk, so neither a new session,
-# a restart nor the CLI re-spends a request on a model that is already out.
-# The record is dropped when the Pacific date changes (= Google's reset).
+# Which models are used up today per key, plus this app's call count per model.
+# Shared by every session through _STATE and kept on disk, so neither a new
+# session, a restart nor the CLI re-spends a request on a key/model that is
+# already out. The record is dropped when the Pacific date changes (= reset).
 
 def _quota_state_path() -> Path:
     return CONFIG.work_dir / "cache" / "quota_state.json"
+
+
+def _empty_key_bucket() -> dict:
+    return {"calls": {}, "unavailable": {}, "search_used_up": False, "invalid": ""}
 
 
 def _quota_state() -> dict:
@@ -580,9 +710,31 @@ def _quota_state() -> dict:
         except (OSError, ValueError):
             state = {}
     if not isinstance(state, dict) or state.get("day") != today:
-        state = {"day": today, "calls": {}, "unavailable": {}}
+        state = {"version": 2, "day": today, "keys": {}}
+    elif "keys" not in state or not isinstance(state.get("keys"), dict):
+        # Migrate legacy single-key schema from earlier versions on the same day.
+        migrated = _empty_key_bucket()
+        if isinstance(state.get("calls"), dict):
+            migrated["calls"] = dict(state["calls"])
+        if isinstance(state.get("unavailable"), dict):
+            migrated["unavailable"] = dict(state["unavailable"])
+        migrated["search_used_up"] = bool(state.get("search_used_up"))
+        state = {"version": 2, "day": today, "keys": {_default_key_id(): migrated}}
     _STATE.quota = state
     return state
+
+
+def _key_bucket(state: dict, key_id: str) -> dict:
+    keys = state.setdefault("keys", {})
+    bucket = keys.get(key_id)
+    if not isinstance(bucket, dict):
+        bucket = _empty_key_bucket()
+        keys[key_id] = bucket
+    bucket.setdefault("calls", {})
+    bucket.setdefault("unavailable", {})
+    bucket.setdefault("search_used_up", False)
+    bucket.setdefault("invalid", "")
+    return bucket
 
 
 def _save_quota_state(state: dict) -> None:
@@ -593,75 +745,227 @@ def _save_quota_state(state: dict) -> None:
         logger.warning(f"[QUOTA] could not save quota state: {exc}")
 
 
-def _record_call(model: str) -> None:
+def _record_call(model: str, key_id: str | None = None) -> None:
+    target = key_id or _active_key_id()
     with _STATE.quota_lock:
         state = _quota_state()
-        state["calls"][model] = state["calls"].get(model, 0) + 1
+        bucket = _key_bucket(state, target)
+        bucket["calls"][model] = bucket["calls"].get(model, 0) + 1
         _save_quota_state(state)
 
 
-def _mark_unavailable(model: str, reason: str) -> None:
+def _mark_unavailable(model: str, reason: str, key_id: str | None = None) -> None:
+    target = key_id or _active_key_id()
     with _STATE.quota_lock:
         state = _quota_state()
-        state["unavailable"][model] = reason
+        bucket = _key_bucket(state, target)
+        bucket["unavailable"][model] = reason
         _save_quota_state(state)
 
 
-def _unavailable_models() -> dict[str, str]:
-    with _STATE.quota_lock:
-        return dict(_quota_state()["unavailable"])
-
-
-def _search_used_up() -> bool:
-    """Today's free Google Search grounding quota is spent. Tracked apart from
-    the models: the model itself still answers without search."""
-    with _STATE.quota_lock:
-        return bool(_quota_state().get("search_used_up"))
-
-
-def _mark_search_used_up() -> None:
+def _mark_key_invalid(key_id: str, reason: str) -> None:
     with _STATE.quota_lock:
         state = _quota_state()
-        state["search_used_up"] = True
+        bucket = _key_bucket(state, key_id)
+        bucket["invalid"] = reason
+        _save_quota_state(state)
+
+
+def _invalid_keys() -> dict[str, str]:
+    key_ids = _configured_key_ids()
+    with _STATE.quota_lock:
+        state = _quota_state()
+        return {
+            k_id: str(_key_bucket(state, k_id).get("invalid") or "")
+            for k_id in key_ids
+            if _key_bucket(state, k_id).get("invalid")
+        }
+
+
+def _unavailable_models(key_id: str | None = None) -> dict[str, str]:
+    with _STATE.quota_lock:
+        state = _quota_state()
+        if key_id is not None:
+            return dict(_key_bucket(state, key_id)["unavailable"])
+        invalid = {
+            k_id for k_id in _configured_key_ids()
+            if _key_bucket(state, k_id).get("invalid")
+        }
+        valid_ids = [k_id for k_id in _configured_key_ids() if k_id not in invalid]
+        if not valid_ids:
+            return {m: "all API keys invalid" for m in CONFIG.all_models()}
+        buckets = [dict(_key_bucket(state, k_id)["unavailable"]) for k_id in valid_ids]
+        common = set(buckets[0].keys())
+        for b in buckets[1:]:
+            common &= set(b.keys())
+        return {m: buckets[0][m] for m in common}
+
+
+def _search_used_up(key_id: str | None = None) -> bool:
+    """Today's free Google Search grounding quota is spent. Tracked per key:
+    the model itself still answers without search, and other keys keep theirs."""
+    with _STATE.quota_lock:
+        state = _quota_state()
+        if key_id is not None:
+            return bool(_key_bucket(state, key_id).get("search_used_up"))
+        valid_ids = [
+            k_id for k_id in _configured_key_ids()
+            if not _key_bucket(state, k_id).get("invalid")
+        ]
+        if not valid_ids:
+            return True
+        return all(bool(_key_bucket(state, k_id).get("search_used_up")) for k_id in valid_ids)
+
+
+def _mark_search_used_up(key_id: str | None = None) -> None:
+    target = key_id or _active_key_id()
+    with _STATE.quota_lock:
+        state = _quota_state()
+        bucket = _key_bucket(state, target)
+        bucket["search_used_up"] = True
         _save_quota_state(state)
 
 
 # ── Short-term cooldowns ────────────────────────────────────────────────────
-# A model that is "busy" (503), timed out or hit a per-minute limit is set
-# aside for a while, for every session, so the next request starts on a
-# model that is answering. In memory only: a restart forgets it.
+# A (key, model) that is "busy" (503), timed out or hit a per-minute limit is
+# set aside for a while, for every session, so the next request starts on a
+# key/model that is answering. In memory only: a restart forgets it.
 COOLDOWN_BUSY_SECONDS = 300
 QUICK_RETRY_SECONDS = 2.0
 
 
-def _cooling_models() -> dict[str, float]:
-    """Models still cooling down -> seconds left."""
+def _cooling_models_for_key(key_id: str, now: float | None = None) -> dict[str, float]:
+    now = time.monotonic() if now is None else now
+    result: dict[str, float] = {}
+    for entry_key, until in _STATE.cooldowns.items():
+        if until <= now:
+            continue
+        if isinstance(entry_key, tuple):
+            k_id, model = entry_key
+            if k_id == key_id:
+                result[model] = max(result.get(model, 0.0), until - now)
+        elif key_id == _default_key_id():
+            result[entry_key] = max(result.get(entry_key, 0.0), until - now)
+    return result
+
+
+def _cooling_models(key_id: str | None = None) -> dict[str, float]:
+    """Models still cooling down -> seconds left (for key_id, or across all valid keys)."""
     now = time.monotonic()
     with _STATE.quota_lock:
-        return {model: until - now for model, until in _STATE.cooldowns.items() if until > now}
+        if key_id is not None:
+            return _cooling_models_for_key(key_id, now)
+        state = _quota_state()
+        valid_ids = [
+            k_id for k_id in _configured_key_ids()
+            if not _key_bucket(state, k_id).get("invalid")
+        ]
+        if not valid_ids:
+            return {}
+        per_key = [_cooling_models_for_key(k_id, now) for k_id in valid_ids]
+        common = set(per_key[0].keys())
+        for d in per_key[1:]:
+            common &= set(d.keys())
+        return {m: min(d[m] for d in per_key) for m in common}
 
 
-def _cool_down(model: str, seconds: float) -> None:
+def _cool_down(model: str, seconds: float, key_id: str | None = None) -> None:
+    target = key_id or _active_key_id()
+    cd_key = (target, model)
     with _STATE.quota_lock:
-        _STATE.cooldowns[model] = max(_STATE.cooldowns.get(model, 0.0), time.monotonic() + seconds)
+        _STATE.cooldowns[cd_key] = max(_STATE.cooldowns.get(cd_key, 0.0), time.monotonic() + seconds)
 
 
-def _clear_cooldown(model: str) -> None:
+def _clear_cooldown(model: str, key_id: str | None = None) -> None:
+    target = key_id or _active_key_id()
     with _STATE.quota_lock:
+        _STATE.cooldowns.pop((target, model), None)
         _STATE.cooldowns.pop(model, None)
 
 
+def _prune_recent_calls(key_id: str, now: float) -> list[float]:
+    recent = [t for t in _STATE.recent_calls.get(key_id, []) if now - t < 60.0]
+    _STATE.recent_calls[key_id] = recent
+    return recent
+
+
+def _key_rpm_wait(key_id: str) -> float:
+    interval = 60.0 / CONFIG.rpm
+    with _STATE.lock:
+        now = time.monotonic()
+        last = _STATE.last_calls.get(key_id, 0.0)
+        wait = max(0.0, last + interval - now)
+        recent = _prune_recent_calls(key_id, now)
+        if len(recent) >= CONFIG.rpm:
+            wait = max(wait, max(0.0, recent[0] + 60.0 - now))
+        return wait
+
+
+def _is_rpm_busy(key_id: str) -> bool:
+    """True when `key_id` would have to wait for RPM or is within 1 call of its 60s RPM cap."""
+    interval = 60.0 / CONFIG.rpm
+    with _STATE.lock:
+        now = time.monotonic()
+        last = _STATE.last_calls.get(key_id, 0.0)
+        if last + interval - now > 0:
+            return True
+        recent = _prune_recent_calls(key_id, now)
+        return CONFIG.rpm >= 2 and len(recent) >= (CONFIG.rpm - 1)
+
+
 def quota_snapshot() -> dict:
-    """For the UI: today's calls, unusable and cooling models, time to the reset."""
-    cooling = _cooling_models()
+    """For the UI: today's calls, unusable and cooling models (aggregate + per key)."""
+    now = time.monotonic()
     with _STATE.quota_lock:
         state = _quota_state()
+        key_ids = _configured_key_ids()
+        total_calls: dict[str, int] = {}
+        key_rows: list[dict] = []
+        valid_ids: list[str] = []
+        for k_id in key_ids:
+            bucket = _key_bucket(state, k_id)
+            calls = dict(bucket["calls"])
+            for m, cnt in calls.items():
+                total_calls[m] = total_calls.get(m, 0) + cnt
+            invalid_reason = str(bucket.get("invalid") or "")
+            if not invalid_reason:
+                valid_ids.append(k_id)
+            key_rows.append({
+                "key_id": k_id,
+                "label": _key_label(k_id),
+                "calls": calls,
+                "unavailable": dict(bucket["unavailable"]),
+                "cooling": _cooling_models_for_key(k_id, now),
+                "search_used_up": bool(bucket.get("search_used_up")),
+                "invalid": invalid_reason,
+                "rpm_busy": _is_rpm_busy(k_id),
+            })
+
+        if valid_ids:
+            unavail_per_key = [dict(_key_bucket(state, k)["unavailable"]) for k in valid_ids]
+            common_unavail = set(unavail_per_key[0].keys())
+            for d in unavail_per_key[1:]:
+                common_unavail &= set(d.keys())
+            global_unavail = {m: unavail_per_key[0][m] for m in common_unavail}
+
+            cool_per_key = [_cooling_models_for_key(k, now) for k in valid_ids]
+            common_cool = set(cool_per_key[0].keys())
+            for d in cool_per_key[1:]:
+                common_cool &= set(d.keys())
+            global_cooling = {m: min(d[m] for d in cool_per_key) for m in common_cool}
+            all_search_used = all(bool(_key_bucket(state, k).get("search_used_up")) for k in valid_ids)
+        else:
+            global_unavail = {m: "all API keys invalid" for m in CONFIG.all_models()}
+            global_cooling = {}
+            all_search_used = True
+
         return {
-            "calls": dict(state["calls"]),
-            "unavailable": dict(state["unavailable"]),
-            "cooling": cooling,
-            "search_used_up": bool(state.get("search_used_up")),
+            "calls": total_calls,
+            "unavailable": global_unavail,
+            "cooling": global_cooling,
+            "search_used_up": all_search_used,
             "reset_in_seconds": _seconds_until_quota_reset(),
+            "keys": key_rows,
         }
 
 
@@ -679,15 +983,30 @@ class _NotGrounded(RuntimeError):
     the next model in the chain (the model itself is not busy)."""
 
 
-def _throttle() -> None:
-    """Keeps at least 60/GEMINI_RPM seconds between Gemini calls so the
+class _SearchQuotaOnKey(RuntimeError):
+    """This key's Google Search grounding quota ran out; another key may still have some."""
+
+
+def _throttle(key_id: str | None = None) -> None:
+    """Keeps at least 60/GEMINI_RPM seconds between Gemini calls per key so the
     free-tier per-minute limit is rarely hit in the first place."""
+    target = key_id or _active_key_id()
     interval = 60.0 / CONFIG.rpm
     with _STATE.lock:
-        wait = _STATE.last_call + interval - time.monotonic()
+        now = time.monotonic()
+        last = _STATE.last_calls.get(target, 0.0)
+        wait = max(0.0, last + interval - now)
+        recent = _prune_recent_calls(target, now)
+        if len(recent) >= CONFIG.rpm:
+            wait = max(wait, max(0.0, recent[0] + 60.0 - now))
         if wait > 0:
             time.sleep(wait)
-        _STATE.last_call = time.monotonic()
+            now = time.monotonic()
+            recent = _prune_recent_calls(target, now)
+        _STATE.last_calls[target] = now
+        _STATE.last_call = now
+        recent.append(now)
+        _STATE.recent_calls[target] = recent
 
 
 def _error_code(exc: Exception) -> int | None:
@@ -807,14 +1126,55 @@ def _classify(exc: Exception) -> str:
     return "fatal"
 
 
-def _readable_error(exc: Exception) -> str:
+def _is_invalid_key_error(exc: Exception) -> bool:
+    code = _error_code(exc)
+    text = str(exc).lower()
+    if code in {400, 403} and ("api key" in text or "api_key_invalid" in text):
+        return True
+    return code == 403 and "permission_denied" in text and "key" in text
+
+
+def _readable_error(exc: Exception, key_id: str | None = None) -> str:
     code = _error_code(exc)
     message = getattr(exc, "message", None) or " ".join(str(exc).split())
-    if code in {400, 403} and "API key" in str(exc):
-        return "Gemini rejected the API key. Check GEMINI_API_KEY in .env."
+    if _is_invalid_key_error(exc):
+        label = f" ({_key_label(key_id)})" if key_id and key_id != _DEFAULT_KEY_ID else ""
+        return f"Gemini rejected the API key{label}. Check GEMINI_API_KEY / gemini1 / gemini2."
     if code == 404:
         return f"Gemini model not found or not available on this key: {message[:300]}"
     return f"Gemini request failed: {message[:400]}"
+
+
+def key_candidates(task: str = "analysis") -> list[str]:
+    """Non-invalid configured key IDs ordered by readiness for `task`."""
+    all_keys = _configured_key_ids()
+    chain = CONFIG.models_for(task)
+    now = time.monotonic()
+    with _STATE.quota_lock:
+        state = _quota_state()
+        eligible: list[tuple[tuple, str]] = []
+        for idx, k_id in enumerate(all_keys):
+            bucket = _key_bucket(state, k_id)
+            if bucket.get("invalid"):
+                continue
+            unavail = bucket["unavailable"]
+            usable = [m for m in chain if m not in unavail]
+            if not usable:
+                continue
+            cooling = _cooling_models_for_key(k_id, now)
+            ready_models = [m for m in usable if m not in cooling]
+            first_ready_rank = chain.index(ready_models[0]) if ready_models else len(chain)
+            calls_on_task = sum(bucket["calls"].get(m, 0) for m in usable)
+            over_soft = 0
+            if ready_models and CONFIG.soft_daily_limit > 0:
+                over_soft = 1 if bucket["calls"].get(ready_models[0], 0) >= CONFIG.soft_daily_limit else 0
+            rpm_busy = 1 if _is_rpm_busy(k_id) else 0
+            score = (0 if ready_models else 1, first_ready_rank, over_soft, rpm_busy, calls_on_task, idx)
+            eligible.append((score, k_id))
+    if not eligible:
+        return all_keys
+    eligible.sort(key=lambda item: item[0])
+    return [k_id for _, k_id in eligible]
 
 
 def _wait_with_countdown(seconds: float, reason: str, notify: Notify) -> None:
@@ -835,29 +1195,28 @@ def call_gemini(
     label: str = "Gemini",
     throttle: bool = True,
     only_models: frozenset[str] | None = None,
+    pin_key_id: str | None = None,
+    require_search: bool = False,
 ) -> T:
     """Runs fn(model_name) until it succeeds, walking the free-tier model
-    chain of `task` ("analysis", "text", "metadata", "story"; TASK_MODEL_ENV).
+    chain of `task` across all configured API keys (GEMINI_API_KEY / gemini,
+    gemini1, gemini2, ...).
 
-    - Models used up today are skipped without sending a request (shared by
-      all sessions until the daily reset at midnight Pacific). Models cooling
-      down after "busy" / timeouts / per-minute limits go to the back.
+    - Prefers the highest-priority model across healthy keys before stepping
+      down to weaker models.
+    - Proactively shifts keys when the active key approaches its per-minute
+      RPM cap or optional soft daily limit (GEMINI_KEY_SOFT_DAILY_LIMIT).
     - 429 per-day limit, 429 "limit: 0" (model not on the free tier) or model
-      not found: mark the model unusable for today and move on;
-      QuotaExhaustedError once the chain is empty.
-    - 429 per-minute limit: if another model is available, cool this one
-      down for Google's retryDelay and switch at once; otherwise wait it out.
-    - 5xx / overloaded / timeout: one quick retry (~2 s) on the same model,
-      then cool it down for COOLDOWN_BUSY_SECONDS and switch. Only when no
-      other model is left does it back off (5/10/20/40/60 s).
-    - Anything else (bad key, bad request, safety block): GeminiCallError now.
-
-    - _NotGrounded from fn: on to the next model at once; GeminiCallError
-      once every model has answered without searching.
+      not found: mark (key, model) unusable for today and shift immediately to
+      the next key/model; QuotaExhaustedError once no (key, model) remains.
+    - 429 per-minute limit / 503 overloaded / timeout: cool down (key, model)
+      and switch immediately to another key/model; only wait/back off when no
+      other candidate is available.
+    - Invalid API key (400/403): mark that key invalid for today and fail over
+      to remaining keys; raise GeminiCallError only if all keys fail.
 
     task=None is for Files API calls: they use no model and no daily quota,
     so fn gets "" and only the per-minute / transient handling applies.
-    `only_models` limits the chain (e.g. to the models that can search).
     """
     chain = CONFIG.models_for(task) if task else [""]
     if only_models is not None:
@@ -867,86 +1226,158 @@ def call_gemini(
                 f"No model set for this step can do it on the free tier (it needs one of "
                 f"{', '.join(sorted(only_models))}). Check the step's model list in .env."
             )
-    passed_over: set[str] = set()  # set aside for the rest of this call
-    current = None
-    failures_on_model = 0
+    all_keys = [pin_key_id] if pin_key_id is not None else _configured_key_ids()
+    passed_over: set[tuple[str, str]] = set()  # (key_id, model) set aside for this call
+    current_pair: tuple[str, str] | None = None
+    failures_on_pair = 0
     deadline = time.monotonic() + CONFIG.max_wait_seconds
 
     while True:
-        unusable = _unavailable_models() if task else {}
-        available = [m for m in chain if m not in unusable]
+        now = time.monotonic()
+        with _STATE.quota_lock:
+            state = _quota_state()
+            valid_keys = [k_id for k_id in all_keys if not _key_bucket(state, k_id).get("invalid")]
+            if not valid_keys:
+                raise GeminiCallError(
+                    "Gemini rejected all configured API keys. Check GEMINI_API_KEY / gemini1 / gemini2."
+                )
+            unusable_by_key = {k_id: dict(_key_bucket(state, k_id)["unavailable"]) for k_id in valid_keys}
+            calls_by_key = {k_id: dict(_key_bucket(state, k_id)["calls"]) for k_id in valid_keys}
+            search_used_by_key = {k_id: bool(_key_bucket(state, k_id).get("search_used_up")) for k_id in valid_keys}
+            cooling_by_key = {k_id: _cooling_models_for_key(k_id, now) for k_id in valid_keys}
+
+        available: list[tuple[str, str]] = []
+        for model in chain:
+            for k_id in valid_keys:
+                if task and model in unusable_by_key[k_id]:
+                    continue
+                if require_search and search_used_by_key[k_id]:
+                    continue
+                available.append((k_id, model))
+
         if not available:
-            details = "; ".join(f"{m}: {unusable.get(m, 'unavailable')}" for m in chain)
+            if require_search and all(search_used_by_key[k] for k in valid_keys):
+                raise QuotaExhaustedError(_search_used_up_message())
+            details = "; ".join(
+                f"{_key_label(k)}/{m}: {unusable_by_key[k].get(m, 'unavailable')}"
+                for m in chain for k in valid_keys
+            )
             raise QuotaExhaustedError(
                 f"No free-tier Gemini model is left for this step today ({details}). "
                 f"The free quota resets at midnight Pacific time, in about {_format_reset_wait()}."
             )
-        # Every model already set aside in this call: keep going with backoff.
-        candidates = [m for m in available if m not in passed_over] or available
+
+        candidates = [pair for pair in available if pair not in passed_over] or available
+        key_index = {k_id: idx for idx, k_id in enumerate(valid_keys)}
+        model_index = {m: idx for idx, m in enumerate(chain)}
+        multi_key = len(valid_keys) > 1
+
+        def _candidate_rank(pair: tuple[str, str]) -> tuple:
+            k_id, m = pair
+            cooling_left = cooling_by_key[k_id].get(m, 0.0) if task else 0.0
+            is_cooling = 1 if cooling_left > 0 else 0
+            m_rank = model_index[m]
+            calls_cnt = calls_by_key[k_id].get(m, 0)
+            over_soft = 1 if (task and multi_key and CONFIG.soft_daily_limit > 0 and calls_cnt >= CONFIG.soft_daily_limit) else 0
+            rpm_busy = 1 if (throttle and multi_key and _is_rpm_busy(k_id)) else 0
+            # When keys are past the soft limit, balance by fewest calls; otherwise keep key order.
+            tie = (calls_cnt, key_index[k_id]) if over_soft else (0, key_index[k_id])
+            return (is_cooling, m_rank, over_soft, rpm_busy, tie, cooling_left)
+
+        candidates.sort(key=_candidate_rank)
+        key_id, model = candidates[0]
+
+        if (key_id, model) != current_pair:
+            if current_pair is not None:
+                prev_key, prev_model = current_pair
+                if key_id != prev_key and model == prev_model:
+                    logger.info(
+                        f"[GEMINI] {label} shifting key {_key_label(prev_key)} -> {_key_label(key_id)} on {model}"
+                    )
+                    notify(f"Switching to {_key_label(key_id)} on {model}")
+                elif key_id != prev_key:
+                    logger.info(
+                        f"[GEMINI] {label} switching to {_key_label(key_id)}/{model}"
+                    )
+                    notify(f"Switching to {model} ({_key_label(key_id)})")
+                else:
+                    notify(f"Switching to {model}")
+            current_pair = (key_id, model)
+            failures_on_pair = 0
+
         if task:
-            cooling = _cooling_models()
-            candidates = [m for m in candidates if m not in cooling] + [m for m in candidates if m in cooling]
-        model = candidates[0]
-        if model != current:
-            if current is not None:
-                notify(f"Switching to {model}")
-            current = model
-            failures_on_model = 0
-        if throttle:
-            _throttle()
-        if task:
-            _record_call(model)
+            _record_call(model, key_id=key_id)
         try:
-            result = fn(model)
+            with bind_gemini_key(key_id):
+                if throttle:
+                    _throttle()
+                result = fn(model)
             if task:
-                _clear_cooldown(model)
+                _clear_cooldown(model, key_id=key_id)
             return result
         except (GeminiCallError, QuotaExhaustedError):
             raise
+        except _SearchQuotaOnKey as exc:
+            logger.warning(f"[GEMINI] {label} key={_key_label(key_id)} search quota used up: {exc}")
+            passed_over.add((key_id, model))
+            notify(f"Search quota reached on {_key_label(key_id)} -- trying next key")
+            continue
         except _NotGrounded as exc:
-            logger.warning(f"[GEMINI] {label} model={model} {exc}")
-            passed_over.add(model)
-            if not any(m not in passed_over for m in available):
+            logger.warning(f"[GEMINI] {label} key={_key_label(key_id)} model={model} {exc}")
+            passed_over.add((key_id, model))
+            if not any(pair not in passed_over for pair in available):
+                grounded_models = list(dict.fromkeys(m for _, m in available))
                 raise GeminiCallError(
-                    f"{exc} on every model that can search ({', '.join(available)}), so nothing was "
+                    f"{exc} on every model that can search ({', '.join(grounded_models)}), so nothing was "
                     "written: it is only written from real Google Search results. Try again in a minute."
                 ) from exc
-            notify(f"{model} did not search Google -- trying the next model")
+            notify(f"{model} did not search Google -- trying the next model/key")
             continue
         except Exception as exc:
             kind = _classify(exc)
             reason = _unusable_reason(exc) if task else None
             if reason:
-                logger.warning(f"[GEMINI] {label} model={model} {reason}: {exc}")
-                _mark_unavailable(model, reason)
-                notify(f"{model}: {reason}")
+                logger.warning(f"[GEMINI] {label} key={_key_label(key_id)} model={model} {reason}: {exc}")
+                _mark_unavailable(model, reason, key_id=key_id)
+                notify(f"{model} ({_key_label(key_id)}): {reason}")
                 continue
+            if _is_invalid_key_error(exc):
+                logger.error(f"[GEMINI] {label} key={_key_label(key_id)} rejected: {exc}")
+                _mark_key_invalid(key_id, "invalid API key")
+                if any(k != key_id for k in valid_keys):
+                    notify(f"API key {_key_label(key_id)} was rejected -- switching to next key")
+                    continue
+                raise GeminiCallError(_readable_error(exc, key_id=key_id)) from exc
             if kind == "fatal":
-                logger.error(f"[GEMINI] {label} model={model} fatal: {exc}")
-                raise GeminiCallError(_readable_error(exc)) from exc
+                logger.error(f"[GEMINI] {label} key={_key_label(key_id)} model={model} fatal: {exc}")
+                raise GeminiCallError(_readable_error(exc, key_id=key_id)) from exc
 
-            failures_on_model += 1
-            can_switch = bool(task) and any(m != model and m not in passed_over for m in available)
+            failures_on_pair += 1
+            can_switch = bool(task) and any(pair != (key_id, model) and pair not in passed_over for pair in available)
             if can_switch and kind == "rate":
-                _cool_down(model, _retry_delay_seconds(exc) or 30.0)
-                passed_over.add(model)
-                logger.warning(f"[GEMINI] {label} model={model} per-minute limit, switching: {exc}")
-                notify(f"{model} is rate-limited -- using the next model")
+                _cool_down(model, _retry_delay_seconds(exc) or 30.0, key_id=key_id)
+                passed_over.add((key_id, model))
+                logger.warning(
+                    f"[GEMINI] {label} key={_key_label(key_id)} model={model} per-minute limit, switching: {exc}"
+                )
+                notify(f"{model} ({_key_label(key_id)}) is rate-limited -- switching")
                 continue
             # "High demand" (503) spells last minutes and a 503 can take ~45 s
             # to arrive, so retrying the same model only adds delay: switch now.
-            if can_switch and kind == "transient" and (failures_on_model >= 2 or _is_overloaded(exc)):
-                _cool_down(model, COOLDOWN_BUSY_SECONDS)
-                passed_over.add(model)
-                logger.warning(f"[GEMINI] {label} model={model} busy, switching: {exc}")
-                notify(f"{model} is busy -- using the next model")
+            if can_switch and kind == "transient" and (failures_on_pair >= 2 or _is_overloaded(exc)):
+                _cool_down(model, COOLDOWN_BUSY_SECONDS, key_id=key_id)
+                passed_over.add((key_id, model))
+                logger.warning(
+                    f"[GEMINI] {label} key={_key_label(key_id)} model={model} busy, switching: {exc}"
+                )
+                notify(f"{model} ({_key_label(key_id)}) is busy -- switching")
                 continue
 
             delay = _retry_delay_seconds(exc) if kind == "rate" else None
             if delay is None and can_switch:  # first transient failure: one quick retry
                 delay = QUICK_RETRY_SECONDS + random.uniform(0.0, 0.5)
             elif delay is None:
-                delay = min(60.0, 5.0 * 2 ** (failures_on_model - 1)) + random.uniform(1.0, 3.0)
+                delay = min(60.0, 5.0 * 2 ** (failures_on_pair - 1)) + random.uniform(1.0, 3.0)
             else:
                 delay += random.uniform(1.0, 3.0)
             remaining = deadline - time.monotonic()
@@ -961,7 +1392,9 @@ def call_gemini(
                 if kind == "rate"
                 else f"Gemini busy/unavailable on {model}"
             )
-            logger.warning(f"[GEMINI] {label} model={model} {kind} failure, waiting {delay:.1f}s: {exc}")
+            logger.warning(
+                f"[GEMINI] {label} key={_key_label(key_id)} model={model} {kind} failure, waiting {delay:.1f}s: {exc}"
+            )
             _wait_with_countdown(delay, wait_reason, notify)
 
 
@@ -1636,10 +2069,10 @@ def _upload_and_wait(path: Path, notify: Notify):
 
     import mimetypes
 
-    client = get_client()
+    active_key = _STATE.active_key_var.get()
     mime_type = mimetypes.guess_type(path.name)[0] or "video/mp4"
     uploaded = call_gemini(
-        lambda _model: client.files.upload(
+        lambda _model: get_client().files.upload(
             file=str(path),
             config=genai_types.UploadFileConfig(mime_type=mime_type, display_name=path.name),
         ),
@@ -1647,6 +2080,7 @@ def _upload_and_wait(path: Path, notify: Notify):
         task=None,
         label="upload",
         throttle=False,
+        pin_key_id=active_key,
     )
     started = time.monotonic()
     while True:
@@ -1660,12 +2094,64 @@ def _upload_and_wait(path: Path, notify: Notify):
         notify("Gemini is processing the uploaded video...")
         time.sleep(3)
         uploaded = call_gemini(
-            lambda _model: client.files.get(name=uploaded.name),
+            lambda _model: get_client().files.get(name=uploaded.name),
             notify,
             task=None,
             label="file-status",
             throttle=False,
+            pin_key_id=active_key,
         )
+
+
+def run_with_uploaded_video(
+    path: Path,
+    use_uploaded: Callable[[Any, str], T],
+    notify: Notify = _noop_notify,
+    *,
+    task: str = "analysis",
+    log_prefix: str = "ANALYZE",
+    upload_fn: Callable[[Path, Notify], Any] | None = None,
+    client_fn: Callable[[], Any] | None = None,
+) -> T:
+    """Upload `path` to Gemini Files API and run `use_uploaded(uploaded, key_id)`,
+    failing over cleanly across configured API keys (deleting each key's remote
+    file in `finally`, since Files API URIs are scoped to the uploading key)."""
+    upload = upload_fn or _upload_and_wait
+    get_active_client = client_fn or get_client
+    keys = key_candidates(task)
+    last_exc: Exception | None = None
+    for index, key_id in enumerate(keys):
+        with bind_gemini_key(key_id):
+            try:
+                notify("Uploading video to Gemini...")
+                uploaded = upload(path, notify)
+            except GeminiCallError as exc:
+                last_exc = exc
+                if index + 1 < len(keys) and key_id in _invalid_keys():
+                    notify(f"{_key_label(key_id)} failed -- trying next key...")
+                    continue
+                raise
+            try:
+                return use_uploaded(uploaded, key_id)
+            except QuotaExhaustedError as exc:
+                last_exc = exc
+                if index + 1 < len(keys):
+                    notify(f"{_key_label(key_id)} quota reached -- switching to {_key_label(keys[index + 1])}...")
+                    continue
+                raise
+            except GeminiCallError as exc:
+                last_exc = exc
+                if index + 1 < len(keys) and key_id in _invalid_keys():
+                    notify(f"{_key_label(key_id)} rejected -- switching to {_key_label(keys[index + 1])}...")
+                    continue
+                raise
+            finally:
+                try:
+                    get_active_client().files.delete(name=uploaded.name)
+                except Exception as exc:
+                    logger.warning(f"[{log_prefix}] could not delete uploaded file {uploaded.name}: {exc}")
+    assert last_exc is not None
+    raise last_exc
 
 
 def analyze_video(path: Path, media: MediaInfo, notify: Notify = _noop_notify) -> tuple[VideoAnalysis, str]:
@@ -1674,19 +2160,17 @@ def analyze_video(path: Path, media: MediaInfo, notify: Notify = _noop_notify) -
     with the measured cuts in the prompt. Returns (analysis, model used)."""
     from google.genai import types as genai_types
 
-    client = get_client()
-    notify("Uploading video to Gemini...")
-    uploaded = _upload_and_wait(path, notify)
-    try:
+    prompt = _analysis_prompt(media)
+
+    def _run_uploaded(uploaded: Any, key_id: str) -> tuple[VideoAnalysis, str]:
         notify("Analysing video with Gemini...")
-        prompt = _analysis_prompt(media)
         video_part = genai_types.Part(
             file_data=genai_types.FileData(file_uri=uploaded.uri, mime_type=uploaded.mime_type),
             video_metadata=genai_types.VideoMetadata(fps=analysis_fps(media.duration_seconds)),
         )
 
         def run(model: str) -> tuple[VideoAnalysis, str]:
-            response = client.models.generate_content(
+            response = get_client().models.generate_content(
                 model=model,
                 contents=[video_part, prompt],
                 config=genai_types.GenerateContentConfig(
@@ -1700,17 +2184,15 @@ def analyze_video(path: Path, media: MediaInfo, notify: Notify = _noop_notify) -
             strict = _parse_structured(response, _StrictVideoAnalysis)
             return VideoAnalysis.model_validate(strict.model_dump()), model
 
-        analysis, model = call_gemini(run, notify, task="analysis", label="analyze")
+        analysis, model = call_gemini(run, notify, task="analysis", label="analyze", pin_key_id=key_id)
         logger.info(
-            f"[ANALYZE] ok model={model} content_type={analysis.content_type} medium={analysis.visual_medium} "
-            f"scenes={len(analysis.scenes)} key_subjects={[h.name for h in analysis.hero_subjects]}"
+            f"[ANALYZE] ok key={_key_label(key_id)} model={model} content_type={analysis.content_type} "
+            f"medium={analysis.visual_medium} scenes={len(analysis.scenes)} "
+            f"key_subjects={[h.name for h in analysis.hero_subjects]}"
         )
         return analysis, model
-    finally:
-        try:
-            client.files.delete(name=uploaded.name)
-        except Exception as exc:
-            logger.warning(f"[ANALYZE] could not delete uploaded file {uploaded.name}: {exc}")
+
+    return run_with_uploaded_video(path, _run_uploaded, notify, task="analysis", log_prefix="ANALYZE")
 
 
 # ============================================================================
@@ -1774,7 +2256,7 @@ class TrendingAudio(BaseModel):
 
 
 def _audio_list(value: Any) -> list[dict]:
-    """Gemini's trending_audio, tolerant of the shapes 2.5-flash-lite sends:
+    """Gemini's trending_audio, tolerant of quirks from lite models:
     one object, plain strings, or other key names."""
     if isinstance(value, (dict, str)):
         value = [value]
@@ -1842,7 +2324,7 @@ class SocialMetadataDraft(BaseModel):
     @field_validator("search_insights", "trending_now", mode="before")
     @classmethod
     def _insights_as_text(cls, value: Any) -> Any:
-        # gemini-2.5-flash-lite sometimes sends this as {"youtube_searches": [...], ...}.
+        # Lite models sometimes send this as {"youtube_searches": [...], ...}.
         if isinstance(value, dict):
             return " ".join(f"{key}: {', '.join(map(str, v)) if isinstance(v, list) else v}."
                             for key, v in value.items())
@@ -1874,8 +2356,8 @@ def grounding_label(queries: list[str], sources: list[dict[str, str]], model: st
     by = f" · {model}" if model else ""
     if queries or sources:
         return f"🔎 Researched with Google Search{by} ({len(queries)} searches, {len(sources)} sources)"
-    return (f"⚠️ Not grounded{by} -- written without Google Search (the 2.5 models were busy or "
-            "today's 500 free searches are used up)")
+    return (f"⚠️ Not grounded{by} -- written without Google Search (search models were busy or "
+            "today's free searches are used up)")
 
 
 # How each reference purpose is attached to a video generator. Kept in code
@@ -2551,7 +3033,7 @@ def _metadata_language_rule(language: str) -> str:
 
 def _metadata_prompt(context: str, kind: str, language: str, search: bool, audio_language: str = "") -> str:
     """kind: "video" (a Short / Reel) or "image" (a post). With search=True the
-    reply is plain-text JSON, because 2.5 models cannot combine Google Search
+    reply is plain-text JSON, because Search grounding cannot always combine
     with a response schema."""
     is_video = kind == "video"
     if search:
@@ -2850,8 +3332,8 @@ def _parse_json_reply(response: Any, schema: type[BaseModel]) -> BaseModel:
         if start < 0:
             raise
         try:
-            # The first complete object; gemini-2.5-flash-lite sometimes
-            # adds a stray "}" or a second copy after it.
+            # The first complete object; some models occasionally
+            # add a stray "}" or a second copy after it.
             data, _ = json.JSONDecoder().raw_decode(text, start)
             return schema.model_validate(data)
         except ValueError as exc:
@@ -2874,15 +3356,13 @@ def generate_with_optional_search(
     """One free-tier Gemini call, grounded in Google Search when it can be.
 
     On a model whose free tier includes Google Search (FREE_SEARCH_MODELS) the
-    call searches; 2.5 models cannot combine search with a response schema, so
-    build_prompt(True) must ask for JSON as plain text. Otherwise -- or once
-    today's free search quota is used up -- build_prompt(False) runs with the
-    schema enforced. Returns (result, searches run, sources used, model);
-    both lists are empty when nothing was searched. `contents_before` (e.g.
-    images) is sent ahead of the prompt. `thinking_budget` caps
-    gemini-2.5-flash's thinking (faster replies); other models ignore it. If
-    a search-capable model answers without searching, it is asked once more,
-    insisting.
+    call searches; build_prompt(True) asks for JSON as plain text so Google Search
+    can run without schema conflicts. Otherwise -- or once today's free search
+    quota is used up -- build_prompt(False) runs with the schema enforced. Returns
+    (result, searches run, sources used, model); both lists are empty when nothing
+    was searched. `contents_before` (e.g. images) is sent ahead of the prompt.
+    `thinking_budget` caps thinking when supported; if a search-capable model
+    answers without searching, it is asked once more, insisting.
 
     require_search: only a grounded answer is returned. Only the search
     models are tried, an answer that still did not search moves on to the
@@ -2893,9 +3373,9 @@ def generate_with_optional_search(
 
     if require_search and _search_used_up():
         raise QuotaExhaustedError(_search_used_up_message())
-    client = get_client()
 
     def ask(model: str, search: bool, insist: bool = False):
+        client = get_client()
         prompt = build_prompt(search)
         if insist:
             prompt += ("\n\nIMPORTANT: run Google Search now, before you answer. An answer that was not "
@@ -2907,7 +3387,7 @@ def generate_with_optional_search(
             "temperature": temperature,
             "automatic_function_calling": genai_types.AutomaticFunctionCallingConfig(disable=True),
         }
-        if thinking_budget is not None and model == "gemini-2.5-flash":
+        if thinking_budget is not None:
             options["thinking_config"] = genai_types.ThinkingConfig(thinking_budget=thinking_budget)
         if search:
             options["tools"] = [genai_types.Tool(google_search=genai_types.GoogleSearch())]
@@ -2924,7 +3404,8 @@ def generate_with_optional_search(
         return _parse_json_reply(response, schema), queries, sources, model
 
     def run(model: str):
-        if model in FREE_SEARCH_MODELS and not _search_used_up():
+        current_key = _active_key_id()
+        if model in FREE_SEARCH_MODELS and not _search_used_up(current_key):
             try:
                 result = ask(model, search=True)
                 if result[1] or result[2]:
@@ -2934,7 +3415,7 @@ def generate_with_optional_search(
                 # checks with zero searches run).
                 logger.info(f"[GEMINI] {label} model={model} answered without searching -- asking again")
                 notify("Gemini answered without searching -- asking it to check with Google Search")
-                _record_call(model)
+                _record_call(model, key_id=current_key)
                 again = ask(model, search=True, insist=True)
                 if again[1] or again[2]:
                     return again
@@ -2946,24 +3427,29 @@ def generate_with_optional_search(
             except Exception as exc:
                 if not _is_search_quota(exc):
                     raise
-                logger.warning(f"[GEMINI] {label} model={model} search quota used up: {exc}")
-                _mark_search_used_up()
+                logger.warning(f"[GEMINI] {label} key={_key_label(current_key)} model={model} search quota used up: {exc}")
+                _mark_search_used_up(current_key)
+                if not _search_used_up():
+                    raise _SearchQuotaOnKey(str(exc)) from exc
                 if require_search:
                     raise QuotaExhaustedError(_search_used_up_message()) from exc
                 notify("Today's free Google Search quota is used up -- continuing without search")
-                _record_call(model)
-        if require_search:  # another session used up the search quota meanwhile
+                _record_call(model, key_id=current_key)
+        if require_search:  # another session or key used up the search quota meanwhile
+            if not _search_used_up():
+                raise _SearchQuotaOnKey("search quota used up on this key")
             raise QuotaExhaustedError(_search_used_up_message())
         return ask(model, search=False)
 
     return call_gemini(run, notify, task=task, label=label,
-                       only_models=FREE_SEARCH_MODELS if require_search else None)
+                       only_models=FREE_SEARCH_MODELS if require_search else None,
+                       require_search=require_search)
 
 
 def _search_used_up_message() -> str:
     return (
         "Metadata is only written from Google Search results, and today's free Google Search quota "
-        "(500 searches a day, shared by gemini-2.5-flash and gemini-2.5-flash-lite) is used up. "
+        "is used up across all configured keys. "
         f"It resets at midnight Pacific time, in about {_format_reset_wait()}."
     )
 
@@ -2989,7 +3475,7 @@ def chosen_audio_language() -> str:
 def generate_metadata(context: str, kind: str, language: str, notify: Notify = _noop_notify,
                       audio_language: str = "", category_hashtag: str = "") -> SocialMetadata:
     """YouTube + Instagram metadata, written only from Google Search results
-    (gemini-2.5-flash, then gemini-2.5-flash-lite). With no grounded answer it
+    (using the 3.x free-tier search models). With no grounded answer it
     raises GeminiCallError / QuotaExhaustedError instead of guessing.
     audio_language: the audience's language for the trending sounds; the
     sidebar choice wins, then this, then `language`.
@@ -3130,7 +3616,6 @@ def generate_prompt(result: "AnalysisResult", duration: int, notify: Notify = _n
         raise ValueError(f"Duration must be one of {CONFIG.output_durations}.")
     if mode == FULL_LENGTH:
         return generate_full_length(result, duration, notify, include_social)
-    client = get_client()
     analysis = VideoAnalysis.model_validate(result.analysis)
     media = MediaInfo(**result.media)
     beat_count = beats_for_duration(duration, len(analysis.scenes))
@@ -3141,7 +3626,7 @@ def generate_prompt(result: "AnalysisResult", duration: int, notify: Notify = _n
     used: dict[str, str] = {}
 
     def run(model: str) -> RecreationPlan:
-        response = client.models.generate_content(
+        response = get_client().models.generate_content(
             model=model,
             contents=contents,
             config=genai_types.GenerateContentConfig(
@@ -3346,7 +3831,6 @@ def generate_full_length(result: "AnalysisResult", part_seconds: int, notify: No
     part ended, and shares one character / style description."""
     from google.genai import types as genai_types
 
-    client = get_client()
     analysis = VideoAnalysis.model_validate(result.analysis)
     media = MediaInfo(**result.media)
     windows = part_windows(media.duration_seconds, media.cuts, part_seconds)
@@ -3355,7 +3839,7 @@ def generate_full_length(result: "AnalysisResult", part_seconds: int, notify: No
     used: dict[str, str] = {}
 
     def run(model: str) -> FullLengthPlan:
-        response = client.models.generate_content(
+        response = get_client().models.generate_content(
             model=model,
             contents=[request],
             config=genai_types.GenerateContentConfig(
@@ -3447,7 +3931,7 @@ ANALYSIS_VERSION = 3
 
 # The weakest free models: an analysis or prompt they wrote is flagged in the
 # UI, and an analysis is not cached so the next try can use a stronger one.
-LITE_MODELS = frozenset({"gemini-3.5-flash-lite", "gemini-2.5-flash-lite", "gemini-3.1-flash-lite"})
+LITE_MODELS = frozenset({"gemini-3.5-flash-lite", "gemini-3.1-flash-lite"})
 
 
 def save_first_frame(video: Path, video_sha: str) -> str:
@@ -3895,7 +4379,10 @@ def _show_image_result(st, status, image_result) -> None:
 
 def _render_quota_sidebar(st) -> None:
     snapshot = quota_snapshot()
-    st.markdown("**Gemini free tier · today**")
+    keys = snapshot.get("keys") or []
+    key_count = len(keys)
+    header = f"**Gemini free tier · today ({key_count} keys)**" if key_count > 1 else "**Gemini free tier · today**"
+    st.markdown(header)
     for model in CONFIG.all_models():
         reason = snapshot["unavailable"].get(model)
         cooling = snapshot["cooling"].get(model)
@@ -3905,10 +4392,21 @@ def _render_quota_sidebar(st) -> None:
             else ":green[available]"
         )
         st.caption(f"`{model}` · {snapshot['calls'].get(model, 0)} call(s) · {status}")
+    if key_count > 1:
+        for entry in keys:
+            total = sum(entry["calls"].values())
+            if entry["invalid"]:
+                k_status = f":red[{entry['invalid']}]"
+            elif entry["rpm_busy"]:
+                k_status = ":orange[throttled]"
+            else:
+                k_status = ":green[ready]"
+            st.caption(f"Key `{entry['label']}` · {total} call(s) · {k_status}")
     search_models = [m for m in CONFIG.models_for("metadata") if m in FREE_SEARCH_MODELS]
     search = (":red[used up -- metadata waits for the reset]" if snapshot["search_used_up"]
               else ":green[available]" if search_models else ":red[no search model left]")
-    st.caption(f"Google Search ({', '.join(search_models) or 'none'}; 500 free a day) · {search}")
+    daily_search_cap = 500 * max(1, sum(1 for k in keys if not k.get("invalid")))
+    st.caption(f"Google Search ({', '.join(search_models) or 'none'}; {daily_search_cap} free a day) · {search}")
     st.caption(
         f"Counts are this app's requests only. Free quotas reset at midnight "
         f"Pacific time (in {_format_reset_wait()})."

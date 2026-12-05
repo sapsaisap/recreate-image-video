@@ -54,6 +54,7 @@ from recreate_video import (
     get_client,
     probe_video,
     render_social_or_generate,
+    run_with_uploaded_video,
 )
 from summary_short import WORDS_PER_SECOND, words_per_second
 
@@ -343,22 +344,21 @@ def find_clips(video: Path, source_url: str, media: MediaInfo, pauses: list[tupl
     mode (Trailer / Teaser) ask for its own kind of clips the same way."""
     from google.genai import types as genai_types
 
-    client = get_client()
     metadata = genai_types.VideoMetadata(fps=frames_per_second(media.duration_seconds))
     prompt_for = build_prompt or _clip_prompt
     used: dict[str, str] = {}
 
-    def ask(part):
-        plan = ask_once(part, prompt_for(media, pauses, cuts, ""))
+    def ask(part, pin_key_id: str | None = None):
+        plan = ask_once(part, prompt_for(media, pauses, cuts, ""), pin_key_id=pin_key_id)
         if looks_chopped(_best_spans(plan.clips, media.duration_seconds), media.duration_seconds):
             logger.info(f"[{label.upper()}] Gemini chopped the video into back-to-back pieces -- asking once more")
             notify("Gemini split the video into back-to-back pieces -- asking again for real moments...")
-            plan = ask_once(part, prompt_for(media, pauses, cuts, CHOPPED_FIX))
+            plan = ask_once(part, prompt_for(media, pauses, cuts, CHOPPED_FIX), pin_key_id=pin_key_id)
         return plan
 
-    def ask_once(part, prompt: str) -> BaseModel:
+    def ask_once(part, prompt: str, pin_key_id: str | None = None) -> BaseModel:
         def run(model: str) -> BaseModel:
-            response = client.models.generate_content(
+            response = get_client().models.generate_content(
                 model=model,
                 contents=[part, prompt],
                 config=genai_types.GenerateContentConfig(
@@ -374,7 +374,8 @@ def find_clips(video: Path, source_url: str, media: MediaInfo, pauses: list[tupl
             return _parse_structured(response, schema)
 
         notify("Gemini is watching the whole video and picking the clips...")
-        return call_gemini(run, notify, task="analysis", label=label)
+        kw = {"pin_key_id": pin_key_id} if pin_key_id is not None else {}
+        return call_gemini(run, notify, task="analysis", label=label, **kw)
 
     if youtube := youtube_watch_url(source_url):
         try:
@@ -382,18 +383,22 @@ def find_clips(video: Path, source_url: str, media: MediaInfo, pauses: list[tupl
             return ask(part), used["model"]
         except GeminiCallError as exc:  # e.g. Gemini cannot open this YouTube video: upload instead
             logger.warning(f"[CLIPS] YouTube link not usable by Gemini ({exc}) -- uploading the file")
-    notify("Uploading the video to Gemini...")
-    uploaded = _upload_and_wait(video, notify)
-    try:
+
+    def _run_uploaded(uploaded, key_id: str) -> tuple[BaseModel, str]:
         part = genai_types.Part(
             file_data=genai_types.FileData(file_uri=uploaded.uri, mime_type=uploaded.mime_type),
             video_metadata=metadata)
-        return ask(part), used["model"]
-    finally:
-        try:
-            client.files.delete(name=uploaded.name)
-        except Exception as exc:
-            logger.warning(f"[CLIPS] could not delete uploaded file {uploaded.name}: {exc}")
+        return ask(part, pin_key_id=key_id), used["model"]
+
+    return run_with_uploaded_video(
+        video,
+        _run_uploaded,
+        notify,
+        task="analysis",
+        log_prefix="CLIPS",
+        upload_fn=_upload_and_wait,
+        client_fn=get_client,
+    )
 
 
 # ============================================================================

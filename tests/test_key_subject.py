@@ -134,7 +134,7 @@ class TestWeakModels:
     def test_note_names_the_lite_models(self):
         note = rv.weak_model_note("gemini-3.5-flash-lite", "gemini-3.6-flash")
         assert note.startswith("Made with gemini-3.5-flash-lite --") and "quota resets" in note
-        assert rv.weak_model_note("gemini-3.6-flash", "gemini-2.5-flash") == ""
+        assert rv.weak_model_note("gemini-3.6-flash", "gemini-3.5-flash") == ""
 
     def test_lite_analysis_is_not_cached(self, work):  # noqa: F811
         for model, cached in [("gemini-3.5-flash-lite", False), ("gemini-3.6-flash", True)]:

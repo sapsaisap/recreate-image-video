@@ -50,6 +50,7 @@ from recreate_video import (
     generate_with_optional_search,
     grounding_label,
     probe_video,
+    run_with_uploaded_video,
     validate_media,
 )
 
@@ -334,9 +335,6 @@ def analyse_source(path: Path, media: MediaInfo, notify: Notify = _noop_notify) 
     resolution keeps a 5-minute video within the free per-minute token limit."""
     from google.genai import types as genai_types
 
-    client = get_client()
-    notify("Uploading the video to Gemini...")
-    uploaded = _upload_and_wait(path, notify)
     prompt = (
         "Watch and listen to this whole video. Return: its title and topic; the spoken language; a short "
         "English summary and its key points in order; the full transcript word for word in the spoken "
@@ -347,14 +345,14 @@ def analyse_source(path: Path, media: MediaInfo, notify: Notify = _noop_notify) 
         f"every timestamp is between 0 and {media.duration_seconds:.0f} seconds. "
         "Never name real people; describe them by appearance."
     )
-    try:
+    def _run_uploaded(uploaded, key_id: str) -> SourceAnalysis:
         video_part = genai_types.Part(
             file_data=genai_types.FileData(file_uri=uploaded.uri, mime_type=uploaded.mime_type),
             video_metadata=genai_types.VideoMetadata(fps=1.0),
         )
 
         def run(model: str) -> SourceAnalysis:
-            response = client.models.generate_content(
+            response = get_client().models.generate_content(
                 model=model,
                 contents=[video_part, prompt],
                 config=genai_types.GenerateContentConfig(
@@ -369,13 +367,18 @@ def analyse_source(path: Path, media: MediaInfo, notify: Notify = _noop_notify) 
             return _parse_structured(response, SourceAnalysis)
 
         notify("Analysing the video with Gemini...")
-        analysis = call_gemini(run, notify, task="analysis", label="summary-analysis")
+        analysis = call_gemini(run, notify, task="analysis", label="summary-analysis", pin_key_id=key_id)
         return drop_moments_outside(analysis, media.duration_seconds)
-    finally:
-        try:
-            client.files.delete(name=uploaded.name)
-        except Exception as exc:
-            logger.warning(f"[SUMMARY] could not delete uploaded file {uploaded.name}: {exc}")
+
+    return run_with_uploaded_video(
+        path,
+        _run_uploaded,
+        notify,
+        task="analysis",
+        log_prefix="SUMMARY",
+        upload_fn=_upload_and_wait,
+        client_fn=get_client,
+    )
 
 
 def extract_moment_frames(video: Path, analysis: SourceAnalysis, folder: Path, duration: float,
@@ -457,7 +460,6 @@ def rewrite_script(narrations: list[str], instruction: str, notify: Notify = _no
     original is kept if Gemini returns a different number of lines."""
     from google.genai import types as genai_types
 
-    client = get_client()
     numbered = "\n".join(f"{number}. {text}" for number, text in enumerate(narrations, start=1))
     request = (
         f"{instruction}\nKeep exactly {len(narrations)} lines, one per scene, in the same order and meaning. "
@@ -465,7 +467,7 @@ def rewrite_script(narrations: list[str], instruction: str, notify: Notify = _no
     )
 
     def run(model: str) -> ScriptRewrite:
-        response = client.models.generate_content(
+        response = get_client().models.generate_content(
             model=model, contents=[request],
             config=genai_types.GenerateContentConfig(
                 http_options=gemini_http_options(TIMEOUT_TEXT_SECONDS), response_mime_type="application/json",

@@ -157,14 +157,14 @@ WRAPPER = textwrap.dedent('''
             raise rv.QuotaExhaustedError("today's free Google Search quota is used up")
         return (trailer.MovieFacts(identified=True, title="Devara", release_date="10 January 2027",
                                    cast="Actor One"), ["devara trailer"], [{{"title": "Wiki", "uri": "https://w"}}],
-                "gemini-2.5-flash")
+                "gemini-3.6-flash")
 
     def fake_metadata(context, kind, language, notify, audio_language="", category_hashtag=""):
         calls.append(("metadata", context, language, category_hashtag))
         return rv.SocialMetadata(youtube_title="T #Shorts", youtube_description="D", youtube_tags="a, b",
                                  instagram_caption="C", instagram_hashtags="#a #b #c #d #e",
                                  trending_audio=[rv.TrendingAudio(track="Some song")],
-                                 model="gemini-2.5-flash", search_queries=["q"])
+                                 model="gemini-3.6-flash", search_queries=["q"])
 
     trailer.download_video = fake_download
     trailer.find_clips = fake_find

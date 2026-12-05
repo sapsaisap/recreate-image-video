@@ -433,7 +433,7 @@ WRAPPER = textwrap.dedent('''
         title = context.splitlines()[1].removeprefix("Clip title idea: ")
         return rv.SocialMetadata(youtube_title=f"{{title}} #Shorts", youtube_description="D", youtube_tags="a, b",
                                  instagram_caption=f"{{title}} caption", instagram_hashtags="#a #b #c #d #e",
-                                 model="gemini-2.5-flash", search_queries=[f"{{title}} recipe"])
+                                 model="gemini-3.6-flash", search_queries=[f"{{title}} recipe"])
 
     def fake_fit(scenes, voice, target, notify=None):
         audio = work / "voice.mp3"
